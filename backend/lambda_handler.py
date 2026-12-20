@@ -38,7 +38,24 @@ from botocore.exceptions import BotoCoreError, ClientError
 AWS_REGION = os.environ.get("AWS_REGION", "ap-south-1")
 DYNAMODB_TABLE = os.environ.get("DYNAMODB_TABLE", "WarmRoutePlanner")
 ROUTE_CALCULATOR_NAME = os.environ.get("ROUTE_CALCULATOR_NAME", "WarmRouteWalkerCalculator")
-DEFAULT_CITY_PK = os.environ.get("DEFAULT_CITY_PK", "CITY#minneapolis")
+DEFAULT_CITY_PK = os.environ.get("DEFAULT_CITY_PK", "CITY#bhopal")
+BEDROCK_MODEL_ID = "anthropic.claude-3-haiku-20240307-v1:0"
+
+EXPLAIN_PROMPT_TEMPLATE = """You are a friendly walking companion in Bhopal on a cold winter evening.
+In 2-3 warm, caring sentences, explain why the Warm route is worth the small
+time penalty over the Fastest route. Mention the actual temperature, time
+difference, and name one hot stop. Conversational, not technical. No lists,
+no markdown.
+
+Weather: {temp_c}°C, feels like {feels_like_c}°C, {condition}.
+Warm route: {warm_distance_m}m, {warm_duration_min} min, {warm_covered_percentage}% covered, hot stops: {hot_stops_csv}.
+Fastest route: {fastest_distance_m}m, {fastest_duration_min} min, fully exposed."""
+
+EXPLAIN_FALLBACK_TEXT = (
+    "It's cold out there tonight — the warm route adds just a few minutes but "
+    "keeps you off the open stretches and passes a hot chai stop on the way. "
+    "Worth it when the wind bites."
+)
 
 WALKING_SPEED_MPS = 1.4
 MODE_MULTIPLIERS = {
@@ -130,8 +147,8 @@ def _calculate_amazon_location_baseline(
 def _handle_post_route(payload: dict[str, Any]) -> dict[str, Any]:
     """
     POST /route
-    Body: { "start": { "lat": 44.9796, "lng": -93.2702 },
-            "end":   { "lat": 44.9768, "lng": -93.2632 },
+    Body: { "start": { "lat": 23.2528, "lng": 77.4586 },
+            "end":   { "lat": 23.2535, "lng": 77.488 },
             "mode":  "warm" | "fastest" }
     """
     start = payload.get("start") or {}
@@ -265,6 +282,70 @@ def _handle_post_spot(payload: dict[str, Any]) -> dict[str, Any]:
     return _response(201, {"spot": item, "persistedToDynamoDB": persisted})
 
 
+def _handle_post_explain(payload: dict[str, Any]) -> dict[str, Any]:
+    """POST /explain — Generate a conversational winter route explanation via Bedrock Claude Haiku."""
+    warm_route = payload.get("warm_route") or {}
+    fastest_route = payload.get("fastest_route") or {}
+    weather = payload.get("weather") or {}
+
+    try:
+        warm_distance_m = int(round(float(warm_route.get("distance_m", 0))))
+        warm_duration_s = float(warm_route.get("duration_s", 0))
+        warm_duration_min = max(1, round(warm_duration_s / 60))
+        warm_covered_percentage = round(float(warm_route.get("warm_covered_percentage", 0)), 1)
+        raw_stops = warm_route.get("hot_stops") or []
+        hot_stops = [str(stop).strip() for stop in raw_stops if str(stop).strip()]
+        hot_stops_csv = ", ".join(hot_stops) if hot_stops else "local chai stall"
+
+        fastest_distance_m = int(round(float(fastest_route.get("distance_m", warm_distance_m))))
+        fastest_duration_s = float(fastest_route.get("duration_s", warm_duration_s))
+        fastest_duration_min = max(1, round(fastest_duration_s / 60))
+
+        temp_c = weather.get("temp_c", 9)
+        feels_like_c = weather.get("feels_like_c", 6)
+        condition = str(weather.get("condition") or "clear and windy").strip()
+    except (TypeError, ValueError):
+        return _response(400, {"error": "Invalid numeric metrics in explain payload."})
+
+    prompt = EXPLAIN_PROMPT_TEMPLATE.format(
+        temp_c=temp_c,
+        feels_like_c=feels_like_c,
+        condition=condition,
+        warm_distance_m=warm_distance_m,
+        warm_duration_min=warm_duration_min,
+        warm_covered_percentage=warm_covered_percentage,
+        hot_stops_csv=hot_stops_csv,
+        fastest_distance_m=fastest_distance_m,
+        fastest_duration_min=fastest_duration_min,
+    )
+
+    try:
+        bedrock = boto3.client("bedrock-runtime", region_name=AWS_REGION)
+        response = bedrock.invoke_model(
+            modelId=BEDROCK_MODEL_ID,
+            contentType="application/json",
+            accept="application/json",
+            body=json.dumps(
+                {
+                    "anthropic_version": "bedrock-2023-05-31",
+                    "max_tokens": 200,
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+            ),
+        )
+        raw_body = response["body"].read().decode("utf-8")
+        parsed = json.loads(raw_body)
+        content_blocks = parsed.get("content") or []
+        explanation = ""
+        if content_blocks and isinstance(content_blocks[0], dict):
+            explanation = str(content_blocks[0].get("text", "")).strip()
+        if not explanation:
+            explanation = EXPLAIN_FALLBACK_TEXT
+        return _response(200, {"explanation": explanation})
+    except (BotoCoreError, ClientError, KeyError, ValueError, json.JSONDecodeError):
+        return _response(200, {"explanation": EXPLAIN_FALLBACK_TEXT})
+
+
 def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     """AWS API Gateway HTTP API v2 Lambda entrypoint."""
     http = event.get("requestContext", {}).get("http", {})
@@ -282,6 +363,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
     if method == "POST" and path.endswith("/route"):
         return _handle_post_route(payload)
+    if method == "POST" and path.endswith("/explain"):
+        return _handle_post_explain(payload)
     if method == "GET" and path.endswith("/spots"):
         return _handle_get_spots()
     if method == "POST" and path.endswith("/spots"):

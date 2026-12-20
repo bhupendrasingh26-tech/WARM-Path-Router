@@ -7,6 +7,7 @@ import { NavigationHUD } from './components/NavigationHUD.jsx'
 import { RouteSidebar } from './components/RouteSidebar.jsx'
 import { DEMO_ROUTE_PRESETS, bhopalWarmStops } from './data/bhopalWarmStops.js'
 import { useLiveLocation } from './hooks/useLiveLocation.js'
+import { fetchServerSpots, submitSpotToServer } from './services/awsApi.js'
 import { isWithinBhopalBounds, reverseGeocodeBhopal } from './services/geocoding.js'
 import { calculateAlternativeRoutes } from './services/osrmRouting.js'
 import {
@@ -119,6 +120,47 @@ function App() {
       // Ignore storage quota errors gracefully
     }
   }, [userSpots])
+
+  useEffect(() => {
+    let active = true
+
+    const syncServerSpots = async () => {
+      try {
+        const serverSpots = await fetchServerSpots()
+        if (!active || serverSpots.length === 0) return
+
+        setUserSpots((prev) => {
+          const merged = [...prev]
+          const seenIds = new Set(merged.map((s) => String(s.id)))
+          const seenFingerprints = new Set(
+            merged.map(
+              (s) => `${String(s.name || '').trim().toLowerCase()}:${Number(s.lat).toFixed(5)}:${Number(s.lng).toFixed(5)}`,
+            ),
+          )
+
+          for (const spot of serverSpots) {
+            const fingerprint = `${spot.name.trim().toLowerCase()}:${spot.lat.toFixed(5)}:${spot.lng.toFixed(5)}`
+            if (seenIds.has(spot.id) || seenFingerprints.has(fingerprint)) {
+              continue
+            }
+            seenIds.add(spot.id)
+            seenFingerprints.add(fingerprint)
+            merged.push(spot)
+          }
+
+          return merged
+        })
+      } catch (err) {
+        console.warn('Skipping server warm stops sync:', err?.message || err)
+      }
+    }
+
+    syncServerSpots()
+
+    return () => {
+      active = false
+    }
+  }, [])
 
   const allWarmStops = useMemo(
     () => [...bhopalWarmStops, ...userSpots],
@@ -595,6 +637,9 @@ function App() {
     }
     setUserSpots((prev) => [...prev, newSpot])
     setPendingSpotCoords(null)
+    submitSpotToServer(newSpot).catch((err) => {
+      console.warn('Failed to sync warm spot to server:', err?.message || err)
+    })
   }
 
   const handleDeleteUserSpot = (spotId) => {

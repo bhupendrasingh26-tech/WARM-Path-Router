@@ -10,6 +10,7 @@ import {
   LocateFixed,
   MapPin,
   Navigation,
+  Quote,
   Search,
   Sparkles,
   X,
@@ -17,6 +18,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { DEMO_ROUTE_PRESETS } from '../data/bhopalWarmStops.js'
+import { fetchExplanation } from '../services/awsApi.js'
 import { searchBhopalPlaces } from '../services/geocoding.js'
 import { RouteTimeline } from './RouteTimeline.jsx'
 
@@ -277,6 +279,15 @@ function formatRouteCardDistance(meters) {
   return `${Math.round(meters)} m`
 }
 
+const EXPLAIN_FALLBACK_TEXT =
+  "It's cold out there tonight — the warm route adds just a few minutes but keeps you off the open stretches and passes a hot chai stop on the way. Worth it when the wind bites."
+
+const DEFAULT_WEATHER = {
+  temp_c: 9,
+  feels_like_c: 6,
+  condition: 'clear and windy',
+}
+
 function getRouteBadgeMeta(label) {
   if (label === 'Warmest') {
     return {
@@ -328,6 +339,65 @@ export function RouteSidebar({
   const activeRoute =
     routes.find((item) => item.id === selectedRouteId) || routes[0] || null
   const isWarm = activeRoute?.label === 'Warmest' || activeRoute?.mode === 'warm'
+
+  const [explanation, setExplanation] = useState('')
+  const [isExplaining, setIsExplaining] = useState(false)
+  const [explainError, setExplainError] = useState(false)
+  const [prevExplainRouteKey, setPrevExplainRouteKey] = useState(
+    `${activeRoute?.id || ''}-${activeRoute?.distanceMeters || 0}`,
+  )
+
+  const currentExplainRouteKey = `${activeRoute?.id || ''}-${activeRoute?.distanceMeters || 0}`
+  if (currentExplainRouteKey !== prevExplainRouteKey) {
+    setPrevExplainRouteKey(currentExplainRouteKey)
+    setExplanation('')
+    setExplainError(false)
+    setIsExplaining(false)
+  }
+
+  const handleExplainRoute = async () => {
+    if (!activeRoute || isExplaining) return
+
+    const warmRouteOption =
+      routes.find((r) => r.label === 'Warmest') ||
+      (activeRoute.label !== 'Fastest' ? activeRoute : routes[0]) ||
+      activeRoute
+    const fastestRouteOption =
+      routes.find((r) => r.label === 'Fastest') ||
+      routes[routes.length - 1] ||
+      activeRoute
+
+    const warmPayload = {
+      distance_m: Math.round(warmRouteOption.distanceMeters || warmRouteOption.totalDistance || 0),
+      duration_s: Math.round(
+        warmRouteOption.durationSec || warmRouteOption.estimatedWalkingTimeSeconds || 0,
+      ),
+      warm_covered_percentage: Number(warmRouteOption.warmPercent ?? 0),
+      hot_stops: (warmRouteOption.warmStopsPassed || []).map((stop) => stop.name).slice(0, 5),
+    }
+
+    const fastestPayload = {
+      distance_m: Math.round(
+        fastestRouteOption.distanceMeters || fastestRouteOption.totalDistance || 0,
+      ),
+      duration_s: Math.round(
+        fastestRouteOption.durationSec || fastestRouteOption.estimatedWalkingTimeSeconds || 0,
+      ),
+    }
+
+    setIsExplaining(true)
+    setExplainError(false)
+
+    try {
+      const text = await fetchExplanation(warmPayload, fastestPayload, DEFAULT_WEATHER)
+      setExplanation(text)
+    } catch {
+      setExplainError(true)
+      setExplanation(EXPLAIN_FALLBACK_TEXT)
+    } finally {
+      setIsExplaining(false)
+    }
+  }
 
   const peekTime = activeRoute?.found
     ? `${Math.max(1, Math.round((activeRoute.durationSec || 0) / 60))} min`
@@ -592,6 +662,44 @@ export function RouteSidebar({
                       </button>
                     )
                   })}
+                </div>
+              )}
+
+              {!isCalculating && activeRoute?.found && (activeRoute.segments?.length || 0) > 0 && (
+                <div className="space-y-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleExplainRoute}
+                    disabled={isExplaining}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 disabled:opacity-60"
+                  >
+                    {isExplaining ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600" />
+                        <span>Asking companion...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Quote className="h-3.5 w-3.5 text-amber-600" />
+                        <span>Why this route?</span>
+                      </>
+                    )}
+                  </button>
+
+                  {explanation && (
+                    <div
+                      className={`rounded-xl border p-3 text-xs leading-relaxed ${
+                        explainError
+                          ? 'border-amber-200 bg-amber-50/80 text-amber-950'
+                          : 'border-amber-300/80 bg-amber-50 text-amber-950'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2">
+                        <Quote className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                        <p>{explanation}</p>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </section>

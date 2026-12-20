@@ -32,9 +32,7 @@ function projectAlongCorridor(start, end, point) {
   return ((point.lng - start.lng) * dx + (point.lat - start.lat) * dy) / lenSq
 }
 
-/**
- * Pick ranked candidate warm stops near the Start → Destination corridor.
- */
+
 export function getCorridorWarmStopCandidates(
   start,
   end,
